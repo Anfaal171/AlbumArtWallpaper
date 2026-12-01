@@ -40,7 +40,7 @@ class MainActivity : Activity() {
         val group = RadioGroup(this)
         listOf("both" to "Home + Lock", "home" to "Home only", "lock" to "Lock only").forEach { (k, label) ->
             group.addView(RadioButton(this).apply {
-                text = label; tag = k; id = generateViewId()
+                text = label; tag = k; id = android.view.View.generateViewId()
                 isChecked = prefs.getString("target", "both") == k
             })
         }
