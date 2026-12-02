@@ -9,8 +9,21 @@ android {
         applicationId = "com.anfaal.albumartwallpaper"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
+        versionCode = (project.findProperty("vCode") as String?)?.toInt() ?: 1
         versionName = "1.0"
+    }
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("coverwall.keystore")
+            storePassword = "coverwall"
+            keyAlias = "coverwall"
+            keyPassword = "coverwall"
+        }
+    }
+    buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("fixed")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
