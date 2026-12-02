@@ -1,11 +1,12 @@
 package com.anfaal.albumartwallpaper
 
-import android.app.WallpaperManager
 import android.content.ComponentName
-import android.graphics.*
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
@@ -13,18 +14,22 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 class ArtListenerService : NotificationListenerService() {
 
     private val spotify = "com.spotify.music"
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor()
+    private val pool = Executors.newCachedThreadPool()
     private val callbacks = mutableMapOf<MediaController, MediaController.Callback>()
     private val seq = AtomicInteger()
     private var lastKey = ""
     private var pending: Runnable? = null
+    private var stopJob: Runnable? = null
     private lateinit var msm: MediaSessionManager
     private lateinit var me: ComponentName
 
@@ -43,54 +48,104 @@ class ArtListenerService : NotificationListenerService() {
         if (::msm.isInitialized) msm.removeOnActiveSessionsChangedListener(sessionsListener)
         callbacks.forEach { (c, cb) -> c.unregisterCallback(cb) }
         callbacks.clear()
+        try {
+            requestRebind(ComponentName(this, ArtListenerService::class.java))
+        } catch (e: Exception) {
+        }
     }
 
     private fun attach(list: List<MediaController>) {
-        callbacks.keys.filter { c -> list.none { it.sessionToken == c.sessionToken } }.forEach {
+        val spot = list.filter { it.packageName == spotify }
+        callbacks.keys.filter { c -> spot.none { it.sessionToken == c.sessionToken } }.forEach {
             it.unregisterCallback(callbacks.remove(it)!!)
         }
-        list.filter { it.packageName == spotify }.forEach { c ->
+        spot.forEach { c ->
             if (callbacks.keys.none { it.sessionToken == c.sessionToken }) {
                 val cb = object : MediaController.Callback() {
-                    override fun onMetadataChanged(m: MediaMetadata?) { onMeta(m) }
+                    override fun onMetadataChanged(m: MediaMetadata?) { evaluate() }
+                    override fun onPlaybackStateChanged(s: PlaybackState?) { evaluate() }
+                    override fun onSessionDestroyed() { evaluate() }
                 }
                 c.registerCallback(cb, main)
                 callbacks[c] = cb
             }
-            onMeta(c.metadata)
         }
+        evaluate()
     }
 
-    private fun onMeta(m: MediaMetadata?) {
-        m ?: return
+    private fun evaluate() {
+        val playing = callbacks.keys.firstOrNull {
+            val s = it.playbackState?.state
+            s == PlaybackState.STATE_PLAYING || s == PlaybackState.STATE_BUFFERING
+        }
+        if (playing == null) {
+            // Nothing playing: go back to the default wallpaper after a short grace period
+            if (stopJob == null && (ArtState.current != null || lastKey.isNotEmpty())) {
+                val job = Runnable {
+                    stopJob = null
+                    seq.incrementAndGet()
+                    lastKey = ""
+                    ArtState.set(null)
+                }
+                stopJob = job
+                main.postDelayed(job, 4000)
+            }
+            return
+        }
+        stopJob?.let {
+            main.removeCallbacks(it)
+            stopJob = null
+        }
+        val m = playing.metadata ?: return
         val title = m.getString(MediaMetadata.METADATA_KEY_TITLE) ?: return
         val artist = m.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
         val album = m.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
-        val spotifyArt = m.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-            ?: m.getBitmap(MediaMetadata.METADATA_KEY_ART)
         val key = "$title|$artist|$album"
         if (key == lastKey) return
         lastKey = key
+        val spotifyArt = m.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: m.getBitmap(MediaMetadata.METADATA_KEY_ART)
         val my = seq.incrementAndGet()
-        // Debounce: if the song is skipped quickly, only the last one is applied
         pending?.let { main.removeCallbacks(it) }
-        pending = Runnable {
-            worker.execute { update(my, title, artist, album, spotifyArt) }
-        }.also { main.postDelayed(it, 1500) }
+        val job = Runnable { pool.execute { load(my, title, artist, album, spotifyArt) } }
+        pending = job
+        main.postDelayed(job, 300)
     }
 
-    private fun update(my: Int, title: String, artist: String, album: String, fallback: Bitmap?) {
+    private fun push(my: Int, b: Bitmap) {
+        if (my != seq.get()) return
+        ArtState.set(b)
+    }
+
+    private fun load(my: Int, title: String, artist: String, album: String, fallback: Bitmap?) {
         try {
-            val art = fetchItunes(title, artist, album) ?: fallback ?: return
-            if (my != seq.get()) return // a newer song arrived meanwhile
-            val dm = resources.displayMetrics
-            val out = cropFill(art, dm.widthPixels, dm.heightPixels)
-            val flags = when (getSharedPreferences("p", MODE_PRIVATE).getString("target", "both")) {
-                "home" -> WallpaperManager.FLAG_SYSTEM
-                "lock" -> WallpaperManager.FLAG_LOCK
-                else -> WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
+            val f = pool.submit(Callable<Bitmap?> { fetchItunes(title, artist, album) })
+            var shownSomething = false
+            val art = try {
+                f.get(1200, TimeUnit.MILLISECONDS)
+            } catch (e: TimeoutException) {
+                null
             }
-            WallpaperManager.getInstance(this).setBitmap(out, null, true, flags)
+            if (art != null) {
+                push(my, art)
+                shownSomething = true
+            } else {
+                // iTunes is slow: show Spotify's art now, upgrade when the hi-res one arrives
+                if (fallback != null) {
+                    push(my, fallback)
+                    shownSomething = true
+                }
+                val late = try {
+                    f.get(6, TimeUnit.SECONDS)
+                } catch (e: Exception) {
+                    null
+                }
+                if (late != null) {
+                    push(my, late)
+                    shownSomething = true
+                }
+            }
+            if (!shownSomething) main.post { if (my == seq.get()) lastKey = "" }
         } catch (t: Throwable) {
             t.printStackTrace()
         }
@@ -99,7 +154,6 @@ class ArtListenerService : NotificationListenerService() {
     private fun like(x: String, y: String) =
         x.isNotEmpty() && y.isNotEmpty() && (x.contains(y) || y.contains(x))
 
-    // Looks the song up on iTunes and downloads the high-res cover
     private fun fetchItunes(title: String, artist: String, album: String): Bitmap? {
         try {
             val firstArtist = artist.split(",", "&", ";")[0].trim()
@@ -124,8 +178,8 @@ class ArtListenerService : NotificationListenerService() {
                 }
             }
             val base = bestUrl ?: return null
-            return download(base.replace("100x100bb", "3000x3000bb"))
-                ?: download(base.replace("100x100bb", "1200x1200bb"))
+            return download(base.replace("100x100bb", "1500x1500bb"))
+                ?: download(base.replace("100x100bb", "1000x1000bb"))
         } catch (e: Exception) {
             return null
         }
@@ -133,31 +187,17 @@ class ArtListenerService : NotificationListenerService() {
 
     private fun httpGet(u: String): String {
         val c = URL(u).openConnection() as HttpURLConnection
-        c.connectTimeout = 8000
-        c.readTimeout = 8000
+        c.connectTimeout = 3000
+        c.readTimeout = 3000
         return c.inputStream.bufferedReader().use { it.readText() }
     }
 
     private fun download(u: String): Bitmap? = try {
         val c = URL(u).openConnection() as HttpURLConnection
-        c.connectTimeout = 8000
-        c.readTimeout = 8000
+        c.connectTimeout = 3000
+        c.readTimeout = 6000
         c.inputStream.use { BitmapFactory.decodeStream(it) }
     } catch (t: Throwable) {
         null
-    }
-
-    // Fills the whole screen with the art (center-crop)
-    private fun cropFill(art: Bitmap, w: Int, h: Int): Bitmap {
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val c = Canvas(out)
-        val p = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-        val scale = maxOf(w / art.width.toFloat(), h / art.height.toFloat())
-        val sw = (w / scale).toInt().coerceAtMost(art.width)
-        val sh = (h / scale).toInt().coerceAtMost(art.height)
-        val sx = (art.width - sw) / 2
-        val sy = (art.height - sh) / 2
-        c.drawBitmap(art, Rect(sx, sy, sx + sw, sy + sh), Rect(0, 0, w, h), p)
-        return out
     }
 }
