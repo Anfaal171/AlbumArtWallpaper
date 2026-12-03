@@ -16,8 +16,10 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.view.Gravity
@@ -119,6 +121,21 @@ class MainActivity : Activity() {
     private fun notifOn() =
         Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
             ?.contains(packageName) == true
+
+    // Opens the Photos / Gallery picker
+    private fun pickImage() {
+        try {
+            val i = if (Build.VERSION.SDK_INT >= 33)
+                Intent(MediaStore.ACTION_PICK_IMAGES)
+            else
+                Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+            startActivityForResult(i, 1)
+        } catch (e: Exception) {
+            val i = Intent(Intent.ACTION_GET_CONTENT)
+            i.type = "image/*"
+            startActivityForResult(Intent.createChooser(i, "Choose image"), 1)
+        }
+    }
 
     private fun tile(
         icon: String, title: String, sub: String,
@@ -235,10 +252,7 @@ class MainActivity : Activity() {
         row2.orientation = LinearLayout.HORIZONTAL
         row2.addView(tile("🖼️", "Default image", "Shown when music stops",
             "#8E7BE0", "#6C5BBE", 2f, { File(filesDir, "default.jpg").exists() }) {
-            val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
-            i.addCategory(Intent.CATEGORY_OPENABLE)
-            i.type = "image/*"
-            startActivityForResult(i, 1)
+            pickImage()
         }, tileLp())
         row2.addView(tile("✨", "Live wallpaper", "Home + lock screen",
             "#D94F86", "#B03A68", -2f,
