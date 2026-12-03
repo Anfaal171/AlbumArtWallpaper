@@ -11,13 +11,11 @@ import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.util.concurrent.Callable
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 class ArtListenerService : NotificationListenerService() {
@@ -107,9 +105,9 @@ class ArtListenerService : NotificationListenerService() {
             ?: m.getBitmap(MediaMetadata.METADATA_KEY_ART)
         val my = seq.incrementAndGet()
         pending?.let { main.removeCallbacks(it) }
-        val job = Runnable { pool.execute { load(my, title, artist, album, spotifyArt) } }
+        val job = Runnable { pool.execute { load(my, key, title, artist, album, spotifyArt) } }
         pending = job
-        main.postDelayed(job, 300)
+        main.postDelayed(job, 200)
     }
 
     private fun push(my: Int, b: Bitmap) {
@@ -117,33 +115,25 @@ class ArtListenerService : NotificationListenerService() {
         ArtState.set(b)
     }
 
-    private fun load(my: Int, title: String, artist: String, album: String, fallback: Bitmap?) {
+    private fun load(my: Int, key: String, title: String, artist: String, album: String, fallback: Bitmap?) {
         try {
-            val f = pool.submit(Callable<Bitmap?> { fetchItunes(title, artist, album) })
-            var shownSomething = false
-            val art = try {
-                f.get(1200, TimeUnit.MILLISECONDS)
-            } catch (e: TimeoutException) {
-                null
+            // Played before? Use the saved hi-res cover instantly
+            val cached = readCache(key)
+            if (cached != null) {
+                push(my, cached)
+                return
             }
-            if (art != null) {
-                push(my, art)
+            // 1) Show Spotify's own art right away
+            var shownSomething = false
+            if (fallback != null) {
+                push(my, fallback)
                 shownSomething = true
-            } else {
-                // iTunes is slow: show Spotify's art now, upgrade when the hi-res one arrives
-                if (fallback != null) {
-                    push(my, fallback)
-                    shownSomething = true
-                }
-                val late = try {
-                    f.get(6, TimeUnit.SECONDS)
-                } catch (e: Exception) {
-                    null
-                }
-                if (late != null) {
-                    push(my, late)
-                    shownSomething = true
-                }
+            }
+            // 2) Fetch the hi-res cover and swap it in
+            val hi = fetchItunes(key, title, artist, album)
+            if (hi != null) {
+                push(my, hi)
+                shownSomething = true
             }
             if (!shownSomething) main.post { if (my == seq.get()) lastKey = "" }
         } catch (t: Throwable) {
@@ -154,11 +144,11 @@ class ArtListenerService : NotificationListenerService() {
     private fun like(x: String, y: String) =
         x.isNotEmpty() && y.isNotEmpty() && (x.contains(y) || y.contains(x))
 
-    private fun fetchItunes(title: String, artist: String, album: String): Bitmap? {
+    private fun fetchItunes(key: String, title: String, artist: String, album: String): Bitmap? {
         try {
             val firstArtist = artist.split(",", "&", ";")[0].trim()
             val term = URLEncoder.encode("$title $firstArtist", "UTF-8")
-            val json = httpGet("https://itunes.apple.com/search?term=$term&media=music&entity=song&limit=10")
+            val json = httpGet("https://itunes.apple.com/search?term=$term&media=music&entity=song&limit=6")
             val results = JSONObject(json).getJSONArray("results")
             val tl = title.lowercase()
             val fa = firstArtist.lowercase()
@@ -178,8 +168,8 @@ class ArtListenerService : NotificationListenerService() {
                 }
             }
             val base = bestUrl ?: return null
-            return download(base.replace("100x100bb", "1500x1500bb"))
-                ?: download(base.replace("100x100bb", "1000x1000bb"))
+            return download(key, base.replace("100x100bb", "1500x1500bb"))
+                ?: download(key, base.replace("100x100bb", "1000x1000bb"))
         } catch (e: Exception) {
             return null
         }
@@ -187,17 +177,45 @@ class ArtListenerService : NotificationListenerService() {
 
     private fun httpGet(u: String): String {
         val c = URL(u).openConnection() as HttpURLConnection
-        c.connectTimeout = 3000
-        c.readTimeout = 3000
+        c.connectTimeout = 2500
+        c.readTimeout = 2500
         return c.inputStream.bufferedReader().use { it.readText() }
     }
 
-    private fun download(u: String): Bitmap? = try {
+    private fun download(key: String, u: String): Bitmap? = try {
         val c = URL(u).openConnection() as HttpURLConnection
         c.connectTimeout = 3000
         c.readTimeout = 6000
-        c.inputStream.use { BitmapFactory.decodeStream(it) }
+        val bytes = c.inputStream.use { it.readBytes() }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        if (bmp != null) writeCache(key, bytes)
+        bmp
     } catch (t: Throwable) {
         null
+    }
+
+    private fun cacheFile(key: String) =
+        File(cacheDir, "art_" + Integer.toHexString(key.hashCode()) + ".jpg")
+
+    private fun readCache(key: String): Bitmap? {
+        val f = cacheFile(key)
+        if (!f.exists()) return null
+        f.setLastModified(System.currentTimeMillis())
+        return try {
+            BitmapFactory.decodeFile(f.path)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun writeCache(key: String, bytes: ByteArray) {
+        try {
+            cacheFile(key).writeBytes(bytes)
+            val files = cacheDir.listFiles { f -> f.name.startsWith("art_") } ?: return
+            if (files.size > 60) {
+                files.sortedBy { it.lastModified() }.take(files.size - 60).forEach { it.delete() }
+            }
+        } catch (t: Throwable) {
+        }
     }
 }
